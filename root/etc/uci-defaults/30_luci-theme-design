@@ -14,10 +14,11 @@ if [ "$(uci -q get 'design.@global[0].navbar_proxy')" = 'vssr' ]; then
 	uci commit design
 fi
 
-# Refresh Bing's daily wallpaper list once a day: cache the URL list in RAM
-# (/tmp), mirror it to flash, and store a few real images under
+# Refresh Bing's daily wallpaper list as soon as the network is up: cache the
+# URL list in RAM (/tmp), mirror it to flash, and store a few real images under
 # /www/luci-static/design/background/ so the login page works offline right
-# after a reboot, even before the first fetch succeeds.
+# after a reboot. Triggered by ifup (with progressive retry), installation,
+# and a 6h cron safety net.
 mkdir -p /usr/share/design
 cat > /usr/share/design/wallpapers.uc <<'DESIGN_WALLPAPERS_UC'
 'use strict';
@@ -40,6 +41,7 @@ const DOWNLOAD_MAX = 4;
 const DOWNLOAD_TIMEOUT = 8;
 const DOWNLOAD_MIN_SIZE = 10240;
 const DOWNLOAD_MAX_SIZE = 8 * 1024 * 1024;
+const CACHE_MAX_AGE = 21600; // 6h, same refresh cadence as the Maofan collector
 
 function fetch_text(url) {
 	let cmd = null;
@@ -125,6 +127,19 @@ function download_bing(items) {
 	}
 }
 
+// A fresh RAM cache means no network round-trip at all. This makes the ifup
+// trigger cheap (and lets the retry loop treat rc=0 as "done") instead of
+// hitting Bing on every interface event.
+let cached = fs.readfile(OUT_PATH);
+if (cached) {
+	try {
+		let c = json(cached);
+		if (type(c?.items) == 'array' && length(c.items) &&
+		    (time() - (c.updated ?? 0)) < CACHE_MAX_AGE && has_local_bing())
+			exit(0);
+	} catch (e) {}
+}
+
 let raw = fetch_text(BING_API);
 if (!raw || !length(trim(raw)))
 	exit(1);
@@ -185,34 +200,79 @@ if (fs.writefile(TMP_PATH, json_body)) {
 		} catch (e) {}
 	}
 
-		let next_sig = sprintf('%J', items);
-		if (next_sig != prev_sig) {
-			if (!fs.access(FLASH_DIR))
-				fs.mkdir(FLASH_DIR, 0o755);
-			if (fs.writefile(FLASH_TMP, json_body))
-				fs.rename(FLASH_TMP, FLASH_PATH);
-		}
+	let next_sig = sprintf('%J', items);
+	if (next_sig != prev_sig) {
+		if (!fs.access(FLASH_DIR))
+			fs.mkdir(FLASH_DIR, 0o755);
+		if (fs.writefile(FLASH_TMP, json_body))
+			fs.rename(FLASH_TMP, FLASH_PATH);
+	}
 
-		// Only when Bing's list changed (usually once a day), or when the local
-		// copies disappeared (e.g. /www reset after a sysupgrade).
-		if (next_sig != prev_sig || !has_local_bing())
-			download_bing(items);
-		exit(0);
+	// Only when Bing's list changed, or when the local copies disappeared
+	// (e.g. /www reset after a sysupgrade).
+	if (next_sig != prev_sig || !has_local_bing())
+		download_bing(items);
+	exit(0);
 }
 exit(1);
 DESIGN_WALLPAPERS_UC
 
-# Daily refresh (06:00), no duplicate entries on upgrades.
+# Bounded runner: no resident daemon, but a hung fetch can never outlive 45s
+# (one Bing API call @4s + up to 4 downloads @8s each).
+cat > /usr/libexec/design-wallpapers-run <<'DESIGN_WALLPAPERS_RUN'
+#!/bin/sh
+LIMIT=45
+/usr/bin/ucode /usr/share/design/wallpapers.uc &
+child=$!
+(sleep "$LIMIT"; kill -TERM "$child" 2>/dev/null) >/dev/null 2>&1 &
+guard=$!
+trap 'kill -TERM "$child" "$guard" 2>/dev/null; exit 1' INT TERM
+wait "$child"; status=$?
+kill -TERM "$guard" 2>/dev/null
+wait "$guard" 2>/dev/null
+exit "$status"
+DESIGN_WALLPAPERS_RUN
+chmod +x /usr/libexec/design-wallpapers-run
+
+# Network-ready trigger with progressive backoff (20/60/180/900s), mirroring
+# the Maofan collector's WALLPAPER_RETRY_STEPS. An ifup before DNS is usable no
+# longer means "wait until tomorrow 06:00"; the lock serialises concurrent ifups.
+mkdir -p /etc/hotplug.d/iface
+cat > /etc/hotplug.d/iface/90-design-wallpapers <<'DESIGN_HOTPLUG'
+#!/bin/sh
+[ "${ACTION:-}" = "ifup" ] || exit 0
+
+LOCK=/tmp/design-wallpapers.lock
+RUN=/usr/libexec/design-wallpapers-run
+[ -x "$RUN" ] || exit 0
+
+(
+	for delay in 0 20 60 180 900; do
+		[ "$delay" -gt 0 ] && sleep "$delay"
+		mkdir "$LOCK" 2>/dev/null || continue
+		"$RUN" >/dev/null 2>&1
+		rc=$?
+		rmdir "$LOCK" 2>/dev/null
+		[ "$rc" -eq 0 ] && break
+	done
+) >/dev/null 2>&1 &
+exit 0
+DESIGN_HOTPLUG
+chmod +x /etc/hotplug.d/iface/90-design-wallpapers
+
+# 6h safety net; replace the legacy 06:00 line when upgrading an older package.
 mkdir -p /etc/crontabs
-CRON_LINE='0 6 * * * /usr/bin/ucode /usr/share/design/wallpapers.uc >/dev/null 2>&1'
-grep -qF '/usr/share/design/wallpapers.uc' /etc/crontabs/root 2>/dev/null || \
-	echo "$CRON_LINE" >> /etc/crontabs/root
+touch /etc/crontabs/root
+sed -i -e '/\/usr\/share\/design\/wallpapers\.uc/d' \
+       -e '/\/usr\/libexec\/design-wallpapers-run/d' /etc/crontabs/root
+echo '0 */6 * * * /usr/libexec/design-wallpapers-run >/dev/null 2>&1' >> /etc/crontabs/root
 if [ -x /etc/init.d/cron ]; then
 	/etc/init.d/cron restart >/dev/null 2>&1 || true
 fi
 
-# First fetch right away, in the background so package installation isn't
-# blocked by network timeouts. Cron keeps it fresh afterwards.
-/usr/bin/ucode /usr/share/design/wallpapers.uc >/dev/null 2>&1 &
+# First attempt right away. The hotplug script backgrounds itself, so package
+# installation is never blocked by network timeouts; retries handle a WAN that
+# is not up yet.
+ACTION=ifup INTERFACE=install /etc/hotplug.d/iface/90-design-wallpapers
 
 exit 0
