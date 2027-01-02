@@ -1,0 +1,449 @@
+{#
+	Design is a clean HTML5 theme for LuCI. It is based on luci-theme-material
+	and luci-theme-neobird.
+
+	Copyright 2015 Lutty Yang <lutty@wcan.in>
+	Copyright 2021 2smile <thinktip@gmail.com>
+
+	Licensed to the public under the Apache License 2.0.
+-#}
+
+{%
+	import { getuid, getspnam } from 'luci.core';
+	import { glob, stat, lsdir, access, readfile } from 'fs';
+
+	const boardinfo = ubus.call('system', 'board');
+	const hostname = striptags(boardinfo?.hostname ?? 'OpenWrt');
+	const dispatch_path = ctx.path ?? [];
+	const request_path = ctx.request_path ?? dispatch_path;
+	const current_path = length(dispatch_path) ? join('-', dispatch_path) : 'main-login';
+	const current_page = length(request_path) ? join('-', request_path) : current_path;
+	const section = uci.get_first('design', 'global');
+	const design = section ? uci.get_all('design', section) : {};
+	const revision = match(design.mode_revision ?? '', /^(0|[1-9][0-9]{0,14})$/) ? design.mode_revision : '0';
+	const mode = design.mode == 'dark' || design.mode == 'light' ? design.mode : 'normal';
+	const proxies = {
+		shadowsocksr: [ 'ShadowsocksR', 'ssr.png' ],
+		homeproxy: [ 'HomeProxy', 'homeproxy.svg' ],
+		openclash: [ 'OpenClash', 'openclash.png' ],
+		nikki: [ 'Nikki', 'nikki.svg' ],
+		passwall: [ 'PassWall', 'passwall.svg' ],
+		passwall2: [ 'PassWall 2', 'passwall2.svg' ]
+	};
+	const navbar = design.navbar != 'close';
+	const selected = design.navbar_proxy ?? 'auto';
+	let proxy = null;
+
+	if (navbar && ctx.authsession && selected != 'hide') {
+		for (let name in proxies) {
+			if ((selected == 'auto' || selected == name) && dispatcher.lookup('admin/services/' + name)) {
+				proxy = name;
+				break;
+			}
+		}
+	}
+
+	// 缓存键取自主题静态资源自身的 mtime/size —— 升级包后这些值必然变化，
+	// 浏览器会重新拉取 CSS/JS；因此发版时不需要再手工同步任何版本号。
+	const css_stat = stat('/www' + media + '/css/style.css');
+	const dark_stat = stat('/www' + media + '/css/dark.css');
+	const js_stat = stat('/www' + media + '/js/style.js');
+	const theme_rev = `${version?.luciversion ?? 'dev'}-design-${css_stat?.mtime ?? 0}-${css_stat?.size ?? 0}-${dark_stat?.size ?? 0}-${js_stat?.size ?? 0}`;
+	let i18n_count = 0, i18n_size = 0, i18n_mtime = 0;
+
+	if (dispatcher.lang && match(dispatcher.lang, /^[A-Za-z0-9_-]+$/)) {
+		for (let p in (glob(`/usr/lib/lua/luci/i18n/*.${dispatcher.lang}.lmo`) || [])) {
+			const st = stat(p);
+			if (st) {
+				i18n_count++;
+				i18n_size += st.size;
+				if (st.mtime > i18n_mtime)
+					i18n_mtime = st.mtime;
+			}
+		}
+	}
+
+	const i18n_rev = `${theme_rev}-i18n-${i18n_count}-${i18n_size}-${i18n_mtime}`;
+
+	// Login wallpaper pool (same three-layer strategy as the Maofan theme):
+	//   1) Local custom folder: /www/luci-static/design/background/*.{jpg,jpeg,png,webp}
+	//   2) Custom image API, or a RAM/flash cached online wallpaper list
+	//   3) Zero-footprint built-in CSS ambient gradients (instant paint + offline fallback)
+	const is_login = (current_path == 'main-login');
+	const wp_mode = lc(trim(design.wallpaper_mode ?? 'auto'));
+	const wp_custom_url = trim(design.wallpaper_url ?? '');
+	let wallpapers = [];
+
+	if (is_login && wp_mode != 'gradient') {
+		const bg_dir = '/www' + media + '/background';
+
+		if (access(bg_dir)) {
+			for (let f in (lsdir(bg_dir) ?? [])) {
+				if (match(lc(f), /\.(jpg|jpeg|png|webp)$/))
+					push(wallpapers, { url: media + '/background/' + f, title: f, local: true });
+			}
+		}
+
+		if (!length(wallpapers)) {
+			if (wp_mode == 'custom' && match(wp_custom_url, /^https?:\/\//)) {
+				push(wallpapers, { url: wp_custom_url, title: '自定义壁纸', dynamic: true });
+			} else if (wp_mode != 'local') {
+				let raw_wp = readfile('/tmp/design-wallpapers.json') ?? readfile('/etc/design/wallpapers-cache.json');
+
+				if (raw_wp) {
+					try {
+						let parsed_wp = json(raw_wp);
+
+						if (type(parsed_wp?.items) == 'array') {
+							for (let item in parsed_wp.items) {
+								if (type(item?.url) == 'string' && match(item.url, /^https?:\/\//)) {
+									let entry = { url: item.url, title: type(item.title) == 'string' ? item.title : '' };
+
+									if (type(item.fallback) == 'string' && match(item.fallback, /^https?:\/\//))
+										entry.fallback = item.fallback;
+
+									push(wallpapers, entry);
+								}
+							}
+						}
+					} catch (e) {}
+				}
+			}
+		}
+	}
+
+	const wallpapers_json = replace(sprintf('%J', wallpapers), /</g, '\\u003c');
+
+	http.prepare_content('text/html; charset=UTF-8');
+-%}
+
+<!DOCTYPE html>
+<html lang="{{ dispatcher.lang }}" data-design-default="{{ mode }}" data-design-revision="{{ revision }}">
+<head>
+<meta charset="utf-8">
+<meta name="theme-color" content="white">
+<style>
+	:root[data-design-dark="true"] { color-scheme: dark; background-color: #000; }
+</style>
+<script>
+	(function() {
+		const root = document.documentElement;
+		const key = 'luci.design.theme';
+		const legacyKey = 'luci.design.mode';
+		const revision = root.dataset.designRevision;
+		const modes = ['normal', 'light', 'dark'];
+		const fallback = root.dataset.designDefault;
+		const media = window.matchMedia('(prefers-color-scheme: dark)');
+		const color = document.querySelector('meta[name="theme-color"]');
+		let mode, button;
+
+		function apply(value) {
+			mode = modes.includes(value) ? value : fallback;
+			const dark = mode === 'dark' || (mode === 'normal' && media.matches);
+			// Plugins may write data-darkmode for their own palette.
+			root.dataset.designDark = dark;
+			root.dataset.darkmode = dark;
+			root.dataset.designMode = mode;
+			color.content = dark ? 'black' : 'white';
+			if (button) {
+				const text = button.dataset[mode] + (mode === fallback ? ' (' + button.dataset.default + ')' : '');
+				button.title = button.dataset.label + ' · ' + text;
+				button.setAttribute('aria-label', button.title);
+			}
+		}
+
+		function save() {
+			try {
+				if (mode === fallback)
+					localStorage.removeItem(key);
+				else
+					localStorage.setItem(key, JSON.stringify({ mode, globalMode: fallback, revision }));
+			} catch (e) {}
+		}
+
+		function restore(initial) {
+			let raw, saved, legacy;
+			try {
+				raw = localStorage.getItem(key);
+				if (initial) {
+					legacy = localStorage.getItem(legacyKey);
+					if (legacy !== null) localStorage.removeItem(legacyKey);
+				}
+				if (raw) saved = JSON.parse(raw);
+			} catch (e) {}
+
+			if (raw === null && revision === '0' && modes.includes(legacy)) {
+				apply(legacy);
+				save();
+				return;
+			}
+
+			if (saved && saved.revision === revision && saved.globalMode === fallback && modes.includes(saved.mode)) {
+				apply(saved.mode);
+				return;
+			}
+
+			// A stale tab must not delete a preference saved by a newer page.
+			if (initial && raw != null && !(Number(saved?.revision) > Number(revision))) {
+				try { localStorage.removeItem(key); } catch (e) {}
+			}
+			apply(fallback);
+		}
+
+		restore(true);
+		const sync = () => { if (mode === 'normal') apply(mode); };
+		if (media.addEventListener) media.addEventListener('change', sync);
+		else media.addListener(sync);
+		window.addEventListener('storage', e => {
+			if (e.key === key || e.key === null) restore();
+		});
+		window.addEventListener('pageshow', e => { if (e.persisted) restore(); });
+		document.addEventListener('DOMContentLoaded', () => {
+			button = document.getElementById('design-mode');
+			if (!button) return;
+			apply(mode);
+			button.addEventListener('click', () => {
+				apply(modes[(modes.indexOf(mode) + 1) % modes.length]);
+				save();
+			});
+		});
+	})();
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0, viewport-fit=cover">
+<link rel="manifest" href="{{ media }}/manifest.json">
+<title>{{ striptags(`${hostname}${dispatched?.title ? ` - ${_(dispatched.title)}` : ''}`) }} - LuCI</title>
+<meta name="format-detection" content="telephone=no, email=no">
+<meta name="x5-fullscreen" content="true">
+<meta name="full-screen" content="yes">
+<meta name="x5-page-mode" content="app">
+<meta name="browsermode" content="application">
+<meta name="msapplication-tap-highlight" content="no">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="application-name" content="{{ hostname }} - LuCI">
+<meta name="apple-mobile-web-app-title" content="{{ hostname }} - LuCI">
+<meta name="msapplication-TileImage" content="{{ media }}/images/icon.png">
+<link rel="icon" href="{{ media }}/images/icon.png" sizes="192x192">
+<link rel="apple-touch-icon" sizes="192x192" href="{{ media }}/images/icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-touch-fullscreen" content="yes">
+<meta name="msapplication-TileColor" content="#09c">
+<link rel="stylesheet" href="{{ media }}/css/style.css?v={{ theme_rev }}">
+<link rel="stylesheet" href="{{ media }}/css/dark.css?v={{ theme_rev }}">
+<link rel="shortcut icon" href="{{ media }}/favicon.ico">
+{% if (node?.css): %}
+<link rel="stylesheet" href="{{ resource }}/{{ node.css }}">
+{% endif %}
+<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ i18n_rev }}"></script>
+<script src="{{ resource }}/cbi.js?v={{ theme_rev }}"></script>
+<script src="{{ media }}/js/style.js?v={{ theme_rev }}" defer></script>
+{% if (css): %}
+<style title="text/css">{{ css }}</style>
+{% endif %}
+</head>
+<body class="lang_{{ dispatcher.lang }} {{ ctx.authsession ? 'logged-in' : '' }} {{ length(dispatch_path) ? `node-${join('-', dispatch_path)}` : 'node-main-login' }}" data-page="{{ entityencode(current_page, true) }}">
+{% if (is_login): %}
+<div class="design-login-bg" aria-hidden="true">
+	<div class="design-login-gradient"></div>
+	<div id="design-photo-a" class="design-login-photo"></div>
+	<div id="design-photo-b" class="design-login-photo"></div>
+	<div class="design-login-scrim"></div>
+</div>
+<button type="button" id="design-bg-next" class="design-bg-btn" title="随机切换背景壁纸">
+	<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16M16 16h5v5"></path></svg>
+	<span>换一张</span>
+</button>
+<script>
+(function() {
+	var body = document.body;
+	var layerA = document.getElementById('design-photo-a');
+	var layerB = document.getElementById('design-photo-b');
+	var bgBtn = document.getElementById('design-bg-next');
+	var wallpapers = {{ wallpapers_json }};
+	var GRADIENT_COUNT = 4;
+	var gradIdx = Math.floor(Math.random() * GRADIENT_COUNT);
+	var wpIdx = -1;
+	var activeLayer = 0;
+	var loadingWp = false;
+	var photoFailed = false;
+
+	function setGradient(idx) {
+		gradIdx = ((idx % GRADIENT_COUNT) + GRADIENT_COUNT) % GRADIENT_COUNT;
+		body.setAttribute('data-design-gradient', String(gradIdx));
+	}
+
+	function showWallpaper(idx) {
+		if (!wallpapers.length || loadingWp) {
+			setGradient(gradIdx + 1);
+			return;
+		}
+
+		idx = ((idx % wallpapers.length) + wallpapers.length) % wallpapers.length;
+		var item = wallpapers[idx];
+
+		var tryUrl = function(rawUrl, allowFallback) {
+			var url = rawUrl;
+
+			if (item.dynamic)
+				url += (url.indexOf('?') === -1 ? '?' : '&') + '_t=' + Date.now();
+
+			loadingWp = true;
+			if (bgBtn) bgBtn.classList.add('is-loading');
+
+			var settled = false;
+			var img = new Image();
+			var onFail = function() {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+
+				if (allowFallback && item.fallback && item.fallback !== rawUrl) {
+					tryUrl(item.fallback, false);
+					return;
+				}
+
+				loadingWp = false;
+				photoFailed = true;
+				if (bgBtn) bgBtn.classList.remove('is-loading');
+				setGradient(gradIdx + 1);
+			};
+			var timer = setTimeout(onFail, allowFallback && item.fallback ? 4500 : 4000);
+
+			img.onload = function() {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				loadingWp = false;
+				photoFailed = false;
+				wpIdx = idx;
+
+				var nextEl = activeLayer === 0 ? layerA : layerB;
+				var prevEl = activeLayer === 0 ? layerB : layerA;
+				activeLayer = 1 - activeLayer;
+
+				if (nextEl) {
+					nextEl.style.backgroundImage = 'url("' + url.replace(/"/g, '%22') + '")';
+					nextEl.classList.add('is-visible');
+				}
+				if (prevEl) prevEl.classList.remove('is-visible');
+
+				body.classList.add('has-photo');
+				if (bgBtn) {
+					bgBtn.classList.remove('is-loading');
+					bgBtn.title = item.title ? (item.title + ' · 点击换一张') : '点击换一张壁纸';
+				}
+				try { sessionStorage.setItem('design-wp-idx', String(idx)); } catch (e) {}
+			};
+
+			img.onerror = onFail;
+			img.src = url;
+		};
+
+		tryUrl(item.url, true);
+	}
+
+	setGradient(gradIdx);
+
+	if (wallpapers.length) {
+		var savedIdx = null;
+		try {
+			var rawSaved = sessionStorage.getItem('design-wp-idx');
+			if (rawSaved != null && !isNaN(+rawSaved)) savedIdx = +rawSaved;
+		} catch (e) {}
+
+		var initIdx = (savedIdx != null && savedIdx >= 0 && savedIdx < wallpapers.length)
+			? savedIdx : Math.floor(Math.random() * wallpapers.length);
+		showWallpaper(initIdx);
+	}
+
+	if (bgBtn) {
+		bgBtn.addEventListener('click', function() {
+			if (wallpapers.length > 1 && !photoFailed) {
+				showWallpaper((wpIdx + 1) % wallpapers.length);
+			} else if (wallpapers.length === 1 && wallpapers[0].dynamic && !photoFailed) {
+				showWallpaper(0);
+			} else {
+				body.classList.remove('has-photo');
+				if (layerA) layerA.classList.remove('is-visible');
+				if (layerB) layerB.classList.remove('is-visible');
+				setGradient(gradIdx + 1);
+			}
+		});
+	}
+})();
+</script>
+{% endif %}
+<header>
+	<div class="fill">
+		<div class="container">
+			<span class="showSide"></span>
+			<a class="brand" href="{{ ctx.authsession ? dispatcher.build_url('admin') : '#' }}">{{ hostname }}</a>
+			<div class="status" id="indicators">
+				{% if (ctx.authsession): %}
+				<button type="button" id="design-mode" aria-label="{{ _('Theme mode') }}"
+					data-label="{{ _('Theme mode') }}" data-default="{{ _('Default') }}"
+					data-normal="{{ _('Follow System') }}" data-light="{{ _('Force Light') }}" data-dark="{{ _('Force Dark') }}">
+					<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path class="mode-normal" d="M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 18v3m-4 0h8"/>
+						<path class="mode-light" d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+						<path class="mode-dark" d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/>
+					</svg>
+				</button>
+				{% endif %}
+			</div>
+		</div>
+	</div>
+</header>
+
+{% if (navbar): %}
+<div class="navbar">
+	<a href="{{ dispatcher.build_url('admin') }}"><img src="{{ media }}/images/home.png"></a>
+	{% if (proxy): %}
+	<a href="{{ dispatcher.build_url('admin/services', proxy) }}" title="{{ proxies[proxy][0] }}">
+		<img src="{{ media }}/images/{{ proxies[proxy][1] }}" alt="{{ proxies[proxy][0] }}">
+	</a>
+	{% endif %}
+	<a href="{{ dispatcher.build_url('admin/network/network') }}"><img src="{{ media }}/images/link.png"></a>
+	<a href="{{ dispatcher.build_url('admin/status/realtime') }}"><img src="{{ media }}/images/rank.png"></a>
+	<a href="{{ dispatcher.build_url('admin/system/admin') }}"><img src="{{ media }}/images/user.png"></a>
+</div>
+{% endif %}
+
+<div class="main">
+	<div class="loading"><span><div class="loading-img"></div>{{ _('Collecting data...') }}</span></div>
+	<div class="main-left" id="mainmenu" style="display:none"></div>
+	<div class="main-right">
+		<div class="modemenu-buttons" style="display:none">
+			<ul id="modemenu"></ul>
+		</div>
+		<div class="darkMask"></div>
+		<div id="maincontent">
+			<div class="container">
+				{% if (getuid() == 0 && getspnam('root')?.pwdp === '' && ctx.authsession && current_page != 'admin-system-admin' && current_page != 'admin-system-admin-password'): %}
+				<div class="alert-message warning">
+					<h4>{{ _('No password set!') }}</h4>
+					<p>{{ _('There is no password set on this router. Please configure a root password to protect the web interface.') }}</p>
+					{% if (dispatcher.lookup('admin/system/admin')): %}
+					<div class="right"><a class="btn" href="{{ dispatcher.build_url('admin/system/admin') }}">{{ _('Go to password configuration...') }}</a></div>
+					{% endif %}
+				</div>
+				{% endif %}
+
+				{% if (boardinfo?.rootfs_type == 'initramfs'): %}
+				<div class="alert-message warning">
+					<h4>{{ _('System running in recovery (initramfs) mode.') }}</h4>
+					<p>{{ _('No changes to settings will be stored and are lost after rebooting. This mode should only be used to install a firmware upgrade') }}</p>
+					{% if (dispatcher.lookup('admin/system/flash')): %}
+					<div class="right"><a class="btn" href="{{ dispatcher.build_url('admin/system/flash') }}">{{ _('Go to firmware upgrade...') }}</a></div>
+					{% endif %}
+				</div>
+				{% endif %}
+
+				<noscript>
+					<div class="alert-message warning">
+						<h4>{{ _('JavaScript required!') }}</h4>
+						<p>{{ _('You must enable JavaScript in your browser or LuCI will not work properly.') }}</p>
+					</div>
+				</noscript>
+
+				<div id="tabmenu" style="display:none"></div>

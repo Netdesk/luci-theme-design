@@ -1,0 +1,7 @@
+config global
+	option mode 'normal'
+	option mode_revision '0'
+	option navbar 'display'
+	option navbar_proxy 'auto'
+	option wallpaper_mode 'auto'
+	option wallpaper_url ''

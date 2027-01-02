@@ -1,0 +1,218 @@
+#!/bin/sh
+
+if [ "$PKG_UPGRADE" != 1 ]; then
+	uci get luci.themes.Design >/dev/null 2>&1 || \
+	uci batch <<-EOF
+		set luci.themes.Design=/luci-static/design
+		set luci.main.mediaurlbase=/luci-static/design
+		commit luci
+	EOF
+fi
+
+if [ "$(uci -q get 'design.@global[0].navbar_proxy')" = 'vssr' ]; then
+	uci set 'design.@global[0].navbar_proxy=auto'
+	uci commit design
+fi
+
+# Refresh Bing's daily wallpaper list once a day: cache the URL list in RAM
+# (/tmp), mirror it to flash, and store a few real images under
+# /www/luci-static/design/background/ so the login page works offline right
+# after a reboot, even before the first fetch succeeds.
+mkdir -p /usr/share/design
+cat > /usr/share/design/wallpapers.uc <<'DESIGN_WALLPAPERS_UC'
+'use strict';
+
+import * as fs from 'fs';
+
+const OUT_PATH = '/tmp/design-wallpapers.json';
+const TMP_PATH = '/tmp/design-wallpapers.json.new';
+const FLASH_DIR = '/etc/design';
+const FLASH_PATH = '/etc/design/wallpapers-cache.json';
+const FLASH_TMP = '/etc/design/wallpapers-cache.json.new';
+const BING_API = 'https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN';
+
+// Besides caching the URL list, mirror a few pictures into the theme's local
+// wallpaper folder so the login page works offline. Fixed slot names keep the
+// footprint bounded: at most DOWNLOAD_MAX files, replaced in place each day.
+const DOWNLOAD_DIR = '/www/luci-static/design/background';
+const DOWNLOAD_OFF = '/etc/design/no-download';
+const DOWNLOAD_MAX = 4;
+const DOWNLOAD_TIMEOUT = 8;
+const DOWNLOAD_MIN_SIZE = 10240;
+const DOWNLOAD_MAX_SIZE = 8 * 1024 * 1024;
+
+function fetch_text(url) {
+	let cmd = null;
+	if (fs.access('/bin/uclient-fetch', 'x'))
+		cmd = "/bin/uclient-fetch -q -T 4 -O - '" + url + "' 2>/dev/null";
+	else if (fs.access('/usr/bin/uclient-fetch', 'x'))
+		cmd = "/usr/bin/uclient-fetch -q -T 4 -O - '" + url + "' 2>/dev/null";
+	else if (fs.access('/usr/bin/curl', 'x'))
+		cmd = "/usr/bin/curl -fsSL --max-time 4 '" + url + "' 2>/dev/null";
+	if (!cmd)
+		return null;
+	let p = fs.popen(cmd, 'r');
+	if (!p)
+		return null;
+	let raw = p.read('all');
+	p.close();
+	return raw;
+}
+
+// Download one picture to dest; return true only when it looks like a real image.
+// URLs come from Bing's JSON, so reject anything with shell metacharacters and
+// keep them single-quoted inside the command.
+function fetch_file(url, dest) {
+	if (!match(url, /^https:\/\/[^'"\s]+$/))
+		return false;
+
+	let cmd = null;
+	if (fs.access('/bin/uclient-fetch', 'x'))
+		cmd = "/bin/uclient-fetch -q -T " + DOWNLOAD_TIMEOUT + " -O '" + dest + "' '" + url + "' 2>/dev/null";
+	else if (fs.access('/usr/bin/uclient-fetch', 'x'))
+		cmd = "/usr/bin/uclient-fetch -q -T " + DOWNLOAD_TIMEOUT + " -O '" + dest + "' '" + url + "' 2>/dev/null";
+	else if (fs.access('/usr/bin/curl', 'x'))
+		cmd = "/usr/bin/curl -fsSL --max-time " + DOWNLOAD_TIMEOUT + " -o '" + dest + "' '" + url + "' 2>/dev/null";
+	if (!cmd)
+		return false;
+
+	let p = fs.popen(cmd, 'r');
+	if (!p)
+		return false;
+	p.read('all');
+	p.close();
+
+	if (!fs.access(dest))
+		return false;
+	let st = fs.stat(dest);
+	return st?.size >= DOWNLOAD_MIN_SIZE && st?.size <= DOWNLOAD_MAX_SIZE;
+}
+
+function has_local_bing() {
+	if (!fs.access(DOWNLOAD_DIR))
+		return false;
+	for (let f in (fs.lsdir(DOWNLOAD_DIR) ?? []))
+		if (match(f, /^bing-[0-9]+\.jpg$/))
+			return true;
+	return false;
+}
+
+function download_bing(items) {
+	if (fs.access(DOWNLOAD_OFF))
+		return;
+
+	if (!fs.access(DOWNLOAD_DIR))
+		fs.mkdir(DOWNLOAD_DIR, 0o755);
+	if (!fs.access(DOWNLOAD_DIR))
+		return;
+
+	for (let i = 0; i < DOWNLOAD_MAX && i < length(items); i++) {
+		// The 1920x1080 variant (fallback) is far smaller than the UHD one.
+		let src = (type(items[i]?.fallback) == 'string' && length(items[i].fallback)) ?
+			items[i].fallback : items[i].url;
+		let num = '' + (i + 1);
+		if (length(num) < 2)
+			num = '0' + num;
+		let final = DOWNLOAD_DIR + '/bing-' + num + '.jpg';
+		let tmp = final + '.new';
+
+		// Write to .new then rename: a half-written file is never picked up by
+		// header.ut's lsdir() scan, and a failed fetch keeps the previous image.
+		if (fetch_file(src, tmp))
+			fs.rename(tmp, final);
+		else if (fs.access(tmp))
+			fs.unlink(tmp);
+	}
+}
+
+let raw = fetch_text(BING_API);
+if (!raw || !length(trim(raw)))
+	exit(1);
+
+let parsed = null;
+try {
+	parsed = json(raw);
+} catch (e) {}
+
+if (type(parsed?.images) != 'array' || !length(parsed.images))
+	exit(1);
+
+let items = [];
+for (let img in parsed.images) {
+	let fallback_u = (type(img?.url) == 'string' && length(img.url)) ? img.url : '';
+	if (length(fallback_u) && substr(fallback_u, 0, 1) == '/')
+		fallback_u = 'https://cn.bing.com' + fallback_u;
+	if (length(fallback_u) && !match(fallback_u, /^https?:\/\//))
+		fallback_u = '';
+
+	let uhd_u = '';
+	if (type(img?.urlbase) == 'string' && length(img.urlbase)) {
+		uhd_u = img.urlbase + '_UHD.jpg';
+		if (substr(uhd_u, 0, 1) == '/')
+			uhd_u = 'https://cn.bing.com' + uhd_u;
+		if (!match(uhd_u, /^https?:\/\//))
+			uhd_u = '';
+	}
+
+	let u = length(uhd_u) ? uhd_u : fallback_u;
+	if (!length(u))
+		continue;
+
+	let title = (type(img.title) == 'string' && length(trim(img.title))) ? trim(img.title) : '';
+	let item = { url: u, title: title };
+	if (length(uhd_u) && length(fallback_u) && fallback_u != uhd_u)
+		item.fallback = fallback_u;
+	push(items, item);
+}
+
+if (!length(items))
+	exit(1);
+
+let payload = { updated: time(), source: 'bing', items: items };
+let json_body = sprintf('%J', payload);
+
+if (fs.writefile(TMP_PATH, json_body)) {
+	fs.rename(TMP_PATH, OUT_PATH);
+
+	// Mirror to flash only when the URL list changed (avoid wearing the flash).
+	let prev_sig = '';
+	let prev_raw = fs.readfile(FLASH_PATH);
+	if (prev_raw) {
+		try {
+			let prev = json(prev_raw);
+			if (type(prev?.items) == 'array')
+				prev_sig = sprintf('%J', prev.items);
+		} catch (e) {}
+	}
+
+		let next_sig = sprintf('%J', items);
+		if (next_sig != prev_sig) {
+			if (!fs.access(FLASH_DIR))
+				fs.mkdir(FLASH_DIR, 0o755);
+			if (fs.writefile(FLASH_TMP, json_body))
+				fs.rename(FLASH_TMP, FLASH_PATH);
+		}
+
+		// Only when Bing's list changed (usually once a day), or when the local
+		// copies disappeared (e.g. /www reset after a sysupgrade).
+		if (next_sig != prev_sig || !has_local_bing())
+			download_bing(items);
+		exit(0);
+}
+exit(1);
+DESIGN_WALLPAPERS_UC
+
+# Daily refresh (06:00), no duplicate entries on upgrades.
+mkdir -p /etc/crontabs
+CRON_LINE='0 6 * * * /usr/bin/ucode /usr/share/design/wallpapers.uc >/dev/null 2>&1'
+grep -qF '/usr/share/design/wallpapers.uc' /etc/crontabs/root 2>/dev/null || \
+	echo "$CRON_LINE" >> /etc/crontabs/root
+if [ -x /etc/init.d/cron ]; then
+	/etc/init.d/cron restart >/dev/null 2>&1 || true
+fi
+
+# First fetch right away, in the background so package installation isn't
+# blocked by network timeouts. Cron keeps it fresh afterwards.
+/usr/bin/ucode /usr/share/design/wallpapers.uc >/dev/null 2>&1 &
+
+exit 0
