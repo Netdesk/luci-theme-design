@@ -5,6 +5,13 @@ name: 构建并发布 APK
 #   2) 打包成功、产物校验通过后，才把 VERSION 递增并提交回 main；
 #   3) 用新提交打 tag 发 Release，最后回查 Release 里确实带上了 apk。
 # 这样任何一步失败都不会白白吃掉一个版本号，也不会留下「发了版本号但没产物」的提交。
+#
+# 触发与发版：
+#   push main         → 版本号 = VERSION+1，发 Release（上传文件即出包出 release）
+#   push v* tag       → 版本号 = tag 里的版本，发 Release（不回写 VERSION）
+#   手动 + publish    → 版本号 = VERSION+1，发 Release
+#   手动不勾 publish  → 只打包，产物留在 Actions Artifacts，不发版不递增
+# 回写提交带 [skip ci]，不会二次触发；GITHUB_TOKEN 的推送本身也不会再触发工作流。
 
 on:
   push:
@@ -74,7 +81,19 @@ jobs:
           }
           bump() { echo "$1" | awk -F. '{ $NF = $NF + 1 } BEGIN{OFS="."} {print}'; }
 
-          # 版本来源优先级：v* tag > 手动输入 > VERSION 文件（+1 或原样）
+          # 是否发版：推 main（自动 +1）、推 v* tag（按 tag 里的版本）、手动勾 publish（自动 +1）
+          RELEASE=false
+          case "$REF" in
+            refs/tags/*)
+              RELEASE=true ;;
+            refs/heads/*)
+              if [ "$EVENT_NAME" = "push" ]; then RELEASE=true; fi ;;
+          esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH" = "true" ]; then
+            RELEASE=true
+          fi
+
+          # 版本来源优先级：v* tag > 手动输入 > VERSION 文件（发版就 +1，不发版原样）
           RAW=""
           case "$REF" in
             refs/tags/*) RAW="${REF#refs/tags/}"; RAW="${RAW#v}" ;;
@@ -87,7 +106,7 @@ jobs:
             || { echo "::error::VERSION 内容不合法: '$BASE'（应形如 7.2，不要带 -r 日期）"; exit 1; }
 
           if [ -z "$RAW" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH" = "true" ]; then
+            if [ "$RELEASE" = "true" ]; then
               RAW="$(bump "$BASE")"; WANT_BUMP=true
             else
               RAW="$BASE"
@@ -113,7 +132,7 @@ jobs:
           echo "$TAG" | grep -Eq '^[A-Za-z0-9._/-]+$' \
             || { echo "::error::tag 含非法字符: $TAG"; exit 1; }
 
-          # 递增只对手动发布生效；tag 触发/只构建不递增
+          # 只有靠 VERSION 递增得到的版本才回写（tag/手填版本不回写）
           [ "$WANT_BUMP" = "true" ] || WANT_BUMP=false
 
           {
@@ -121,9 +140,10 @@ jobs:
             echo "next=$NEXT_BASE"
             echo "tag=$TAG"
             echo "bump=$WANT_BUMP"
+            echo "release=$RELEASE"
             echo "sha=$(git rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
-          echo "本次版本: $V / tag: $TAG / 打包后递增: $WANT_BUMP"
+          echo "本次版本: $V / tag: $TAG / 发版: $RELEASE / 回写递增: $WANT_BUMP"
 
       # 不用 Docker：Alpine minirootfs 自带 apk-tools 3（含 mkpkg），
       # 用 musl 动态加载器直接调用，免 root、免容器，产物落地路径与版本名都由 shell 明确指定。
@@ -229,12 +249,10 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "VERSION 已更新为 ${VERSION_NEXT}（commit $(git rev-parse --short HEAD)）"
 
-      # 只有「手动运行且勾了 publish」和「推 v* tag」才发 Release
+      # 推 main / 推 v* tag / 手动勾 publish 都会发 Release；手动不勾 publish 只打包
       - name: 发布 Release
         id: release
-        if: >-
-          ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) ||
-              startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ steps.meta.outputs.release == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
