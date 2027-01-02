@@ -125,39 +125,86 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "本次版本: $V / tag: $TAG / 打包后递增: $WANT_BUMP"
 
-      # 主题是 noarch 静态资源，apk-tools 3 的 mkpkg 足够，不需要 OpenWrt SDK
-      - name: 打包 .apk
-        run: |
-          docker run --rm -e VERSION="${{ steps.meta.outputs.version }}" \
-            -v "$PWD:/src" -w /src alpine:edge sh -ec '
-              apk add --no-cache apk-tools
-              apk --version
-              # mkpkg 子命令是 apk-tools 3 才有的；版本不对就直接说明
-              apk --version | head -1 | grep -q 'apk-tools 3\.' \
-                || { echo "需要 apk-tools 3.x（含 mkpkg 子命令），当前版本见上一行" >&2; exit 1; }
-              sh ./scripts/build-apk.sh
-            '
-
-      - name: 校验产物
+      # 不用 Docker：Alpine minirootfs 自带 apk-tools 3（含 mkpkg），
+      # 用 musl 动态加载器直接调用，免 root、免容器，产物落地路径与版本名都由 shell 明确指定。
+      - name: 准备 apk-tools
+        id: apktools
         run: |
           set -eu
-          apk="dist/luci-theme-design-${{ steps.meta.outputs.version }}.apk"
-          [ -s "$apk" ] || { echo "::error::打包脚本没有产出 $apk"; exit 1; }
-          ls -l "$apk"
-          # apk 包是 tar.gz 容器，解出首个成员确认版本号真的写对了
-          tar tzf "$apk" >/dev/null || { echo "::error::$apk 不是合法的 apk 包"; exit 1; }
+          dir="$RUNNER_TEMP/apktools"
+          rm -rf "$dir"; mkdir -p "$dir"
+          base="https://dl-cdn.alpinelinux.org/alpine/edge/releases/x86_64"
+          name="alpine-minirootfs-3.25.0-x86_64.tar.gz"
+          if ! curl -fsSL --retry 3 --max-time 180 -o "$RUNNER_TEMP/mr.tar.gz" "$base/$name"; then
+            name="$(curl -fsSL --max-time 60 "$base/" | grep -o 'alpine-minirootfs-[0-9.]*-x86_64\.tar\.gz' | sort -uV | tail -1)"
+            [ -n "$name" ] || { echo "::error::取不到 alpine-minirootfs"; exit 1; }
+            curl -fsSL --retry 3 --max-time 180 -o "$RUNNER_TEMP/mr.tar.gz" "$base/$name"
+          fi
+          echo "minirootfs: $name"
+          tar xzf "$RUNNER_TEMP/mr.tar.gz" -C "$dir"
+          mkdir -p "$dir/bin"
+          cat > "$dir/bin/apk" <<'SH'
+          #!/bin/sh
+          base="$(cd "$(dirname "$0")/.." && pwd)"
+          exec "$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib:$base/usr/lib" "$base/sbin/apk" "$@"
+          SH
+          chmod +x "$dir/bin/apk"
+          "$dir/bin/apk" --version
+          "$dir/bin/apk" --version | head -1 | grep -q 'apk-tools 3\.' \
+            || { echo "::error::需要 apk-tools 3.x（含 mkpkg 子命令）"; exit 1; }
+          echo "$dir/bin" >> "$GITHUB_PATH"
+
+      # 版本号用 shell 变量直接传给脚本，打包后立刻回读真实产物名，不再靠猜文件名
+      - name: 打包 .apk
+        id: build
+        env:
+          BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          echo "目标版本: $BUILD_VERSION"
+          printf '%s\n' "$BUILD_VERSION" > .build-version
+          VERSION="$BUILD_VERSION" sh ./scripts/build-apk.sh
+          echo "--- dist 目录 ---"
+          ls -l dist || true
+          apks="$(ls dist/*.apk 2>/dev/null || true)"
+          [ -n "$apks" ] || { echo "::error::打包结束但 dist 里没有 apk"; exit 1; }
+          [ "$(printf '%s\n' "$apks" | wc -l)" -eq 1 ] \
+            || { echo "::error::dist 里有多个 apk: $(printf '%s ' $apks)"; exit 1; }
+          echo "实际产物: $apks"
+          { echo "apk=$apks"; echo "version=$BUILD_VERSION"; } >> "$GITHUB_OUTPUT"
+          rm -f .build-version
+
+      - name: 校验产物
+        env:
+          APK: ${{ steps.build.outputs.apk }}
+          V: ${{ steps.build.outputs.version }}
+        run: |
+          set -eu
+          [ -s "$APK" ] || { echo "::error::$APK 不存在或是空文件"; ls -la dist || true; exit 1; }
+          [ "$(basename "$APK")" = "luci-theme-design-$V.apk" ] \
+            || { echo "::error::产物名与版本不一致：期望 luci-theme-design-$V.apk，实际 $(basename "$APK")"; exit 1; }
+          # apk-tools 3 的包是 ADB 容器（文件头 ADBd），不是 tar.gz；apk-tools 2 才是 gzip(tar)
+          magic="$(od -An -tx1 -N4 "$APK" | tr -d ' \n')"
+          case "$magic" in
+            41444264) fmt="apk-tools 3 / ADB" ;;
+            1f8b*)    fmt="apk-tools 2 / gzip tar" ;;
+            *)        echo "::error::$APK 头 4 字节是 $magic，不是 apk 包"; exit 1 ;;
+          esac
+          echo "包格式: $fmt"
+          ls -l "$APK"
           {
-            echo "### luci-theme-design ${{ steps.meta.outputs.version }}"
+            echo "### luci-theme-design $V"
             echo
-            echo "- 体积: $(du -h "$apk" | cut -f1)"
-            echo "- sha256: $(sha256sum "$apk" | cut -d' ' -f1)"
+            echo "- 体积: $(du -h "$APK" | cut -f1)"
+            echo "- sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
+            echo "- 包格式: $fmt"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: luci-theme-design-apk-${{ steps.meta.outputs.version }}
-          path: dist/luci-theme-design-${{ steps.meta.outputs.version }}.apk
+          name: luci-theme-design-apk-${{ steps.build.outputs.version }}
+          path: ${{ steps.build.outputs.apk }}
           if-no-files-found: error
 
       # 打包成功后才递增并回写，避免构建失败也吃掉一个版本号
@@ -206,7 +253,7 @@ jobs:
 
             未签名包，`--allow-untrusted` 必须加；装完强刷浏览器（Ctrl/Cmd+Shift+R）拉新 CSS/JS。
             noarch 静态资源包，不需要 OpenWrt SDK；本版本对应 `VERSION = ${{ steps.meta.outputs.next }}`。
-          files: dist/luci-theme-design-${{ steps.meta.outputs.version }}.apk
+          files: ${{ steps.build.outputs.apk }}
 
       # 发完回查一次，防止「工作流绿了但资产没上去」（gh 已预装在 ubuntu-latest）
       - name: 校验 Release 资产
@@ -214,7 +261,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          ASSET: luci-theme-design-${{ steps.meta.outputs.version }}.apk
+          ASSET: luci-theme-design-${{ steps.build.outputs.version }}.apk
         run: |
           set -eu
           names=""
