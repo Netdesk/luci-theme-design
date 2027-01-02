@@ -1,0 +1,158 @@
+name: 构建并发布 APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '覆盖版本号（留空 = 用 VERSION 文件；勾选 publish 时自动 +1）'
+        required: false
+        default: ''
+      tag:
+        description: 'Release tag（留空 = v<版本号>）'
+        required: false
+        default: ''
+      publish:
+        description: '创建 / 更新 GitHub Release'
+        type: boolean
+        required: false
+        default: true
+      prerelease:
+        description: '标记为预发布'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+# 同一分支串行，避免两次发布同时读 VERSION 后各自 +1 撞号
+concurrency:
+  group: apk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 打包 APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 静态自检：版本号、Makefile 的 LUCI_MINIFY_CSS、CSS 字体、资源引用、脚本语法
+      - name: 静态自检
+        run: sh scripts/check.sh
+
+      # 版本号规则：<VERSION>-r<生成日期>
+      #   7.2 只存在于 VERSION 文件；手动发布时 +1（7.2 -> 7.3）并回写仓库；
+      #   push 到 main 只构建不递增；推 v* tag 由 tag 决定版本。
+      - name: 解析版本号
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -eu
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
+
+          with_rev() {
+            case "$1" in
+              *-r[0-9]*) printf '%s' "$1" ;;
+              *)         printf '%s-r%s' "$1" "$BUILD_DATE" ;;
+            esac
+          }
+          bump() { echo "$1" | awk -F. 'BEGIN{OFS="."} { $NF = $NF + 1; print }'; }
+
+          RAW=""
+          DO_BUMP=false
+          case "$REF" in
+            refs/tags/*) RAW="${REF#refs/tags/}"; RAW="${RAW#v}" ;;
+          esac
+          [ -n "$RAW" ] || RAW="$INPUT_VERSION"
+
+          if [ -z "$RAW" ]; then
+            BASE="$(tr -d '[:space:]' < VERSION)"
+            echo "$BASE" | grep -Eq '^[0-9]+(\.[0-9]+)*$' \
+              || { echo "::error::VERSION 内容不合法: '$BASE'（应形如 7.2）"; exit 1; }
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH" = "true" ]; then
+              RAW="$(bump "$BASE")"
+              DO_BUMP=true
+            else
+              RAW="$BASE"
+            fi
+          fi
+
+          V="$(with_rev "$RAW")"
+          case "$V" in *[!A-Za-z0-9._+-]*)
+            echo "::error::版本号含非法字符: $V"; exit 1 ;;
+          esac
+          # apk 只接受一个 -r<数字> 段；出现 7.2-r20270103-r1 这类值会被 mkpkg 拒绝
+          if echo "$V" | grep -Eq -- '-r[0-9]+-r'; then
+            echo "::error::版本号含两个 -r 段: $V"; exit 1
+          fi
+          if ! echo "${V##*-r}" | grep -Eq '^[0-9]{8}$'; then
+            echo "::error::版本号必须是 <n>.<n>-r<8 位日期>，当前: $V"; exit 1
+          fi
+
+          if [ "$DO_BUMP" = "true" ]; then
+            echo "${V%-r*}" > VERSION
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add VERSION
+            git commit -q -m "chore(release): v$V [skip ci]"
+            git push origin "HEAD:${REF#refs/heads/}" || {
+              echo "::error::VERSION 回写失败：检查分支保护与 Actions 的 Read and write 权限"; exit 1; }
+          fi
+
+          TAG="${INPUT_TAG:-v$V}"
+          case "$REF" in refs/tags/*) TAG="${REF#refs/tags/}" ;; esac
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"     >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Version: $V / Tag: $TAG"
+
+      # 主题是 noarch 静态资源，apk-tools 3 的 mkpkg 足够，不需要 OpenWrt SDK
+      - name: 打包 .apk
+        run: |
+          docker run --rm -e VERSION="${{ steps.meta.outputs.version }}" \
+            -v "$PWD:/src" -w /src alpine:edge sh -ec '
+              apk add --no-cache apk-tools
+              apk --version
+              sh ./scripts/build-apk.sh
+            '
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-theme-design-apk-${{ steps.meta.outputs.version }}
+          path: dist/luci-theme-design-${{ steps.meta.outputs.version }}.apk
+          if-no-files-found: error
+
+      # 只有「手动运行且勾选 publish」和「推 v* tag」才发 Release
+      - name: 发布 Release
+        if: >-
+          ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) ||
+              startsWith(github.ref, 'refs/tags/') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.meta.outputs.sha }}
+          name: luci-theme-design ${{ steps.meta.outputs.version }}
+          prerelease: ${{ inputs.prerelease || false }}
+          make_latest: ${{ !inputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ### 安装
+
+            ```sh
+            apk add --allow-untrusted ./luci-theme-design-${{ steps.meta.outputs.version }}.apk
+            ```
+
+            未签名包，`--allow-untrusted` 必须加；装完强刷浏览器（Ctrl/Cmd+Shift+R）拉新 CSS/JS。
+            noarch 静态资源包，无需 OpenWrt SDK 编译。
+          files: dist/luci-theme-design-${{ steps.meta.outputs.version }}.apk
