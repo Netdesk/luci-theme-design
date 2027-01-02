@@ -1,0 +1,14 @@
+# macOS / 编辑器杂物
+.DS_Store
+*.swp
+*~
+Thumbs.db
+
+# 画布 / 设计工具元数据
+*.miora
+
+# 构建产物
+build/
+dist/
+*.apk
+*.ipk
