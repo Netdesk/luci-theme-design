@@ -72,6 +72,23 @@ SIZE="$(du -sk "$PKGROOT" | cut -f1 | tr -d ' ')"
 echo "版本: $VERSION"
 echo "文件: $COUNT 个，解包后约 ${SIZE} KB"
 
+# apk mkpkg ships no install hooks by default. Official buildroot packages get
+# /etc/uci-defaults applied by default_postinst at install time; without that,
+# a plain `apk add` only drops the script on disk and nothing runs until the
+# next reboot. Embed an explicit post-install script so the theme takes effect
+# immediately. The type name must match apk-tools' schema_scripts field
+# ("post-install"), and the script lives in the ADB metadata, not in the file
+# list, so the package manifest is unchanged.
+POSTINST="$BUILD/post-install"
+cat > "$POSTINST" <<'POST_INSTALL'
+#!/bin/sh
+[ -f /etc/uci-defaults/30_luci-theme-design ] || exit 0
+sh /etc/uci-defaults/30_luci-theme-design && rm -f /etc/uci-defaults/30_luci-theme-design
+exit 0
+POST_INSTALL
+chmod +x "$POSTINST"
+sh -n "$POSTINST"
+
 if [ "$DRY_RUN" = "1" ]; then
 	echo "DRY_RUN=1：仅校验清单，未生成 apk。清单前 10 行："
 	head -10 "$META.list"
@@ -89,6 +106,7 @@ OUT_APK="$OUT/luci-theme-design-$VERSION.apk"
 $APK_MKPKG \
 	--files "$PKGROOT" \
 	--output "$OUT_APK" \
+	--script "post-install:$POSTINST" \
 	--info "name:luci-theme-design" \
 	--info "version:$VERSION" \
 	--info "arch:noarch" \
