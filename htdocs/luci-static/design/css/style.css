@@ -5717,3 +5717,266 @@ html[data-design-dark="true"] .design-bg-btn {
     .design-bg-btn { right: 14px; bottom: max(12px, env(safe-area-inset-bottom)); }
     body.node-main-login > .main > .main-right > #maincontent > .container > form { padding: 22px 20px 20px; }
 }
+
+/* ===== Login form redesign (Maofan-style) =====
+   Rendered by themes/design/sysauth.ut. Everything here is scoped to
+   body.node-main-login / .design-login-form, so authenticated pages keep the
+   stock Design look. --dl-* variables make the dark.css state
+   (html[data-design-dark="true"]) apply without duplicating rules. */
+body.node-main-login {
+	--dl-ink: #1f2328;
+	--dl-muted: #65707d;
+	--dl-border: #dce3ec;
+	--dl-input-bg: rgba(255, 255, 255, .94);
+	--dl-subtle: rgba(241, 245, 249, .88);
+	--dl-accent: #18a3ba;
+	--dl-primary: #2c2f34;
+	--dl-primary-hover: #191c20;
+	--dl-primary-fg: #fff;
+	--dl-danger-bg: #ffebec;
+	--dl-danger-fg: #cf222e;
+}
+html[data-design-dark="true"] body.node-main-login {
+	--dl-ink: #eef1f5;
+	--dl-muted: #98a2b3;
+	--dl-border: rgba(255, 255, 255, .12);
+	--dl-input-bg: rgba(18, 21, 26, .84);
+	--dl-subtle: rgba(42, 48, 58, .84);
+	--dl-accent: #3ccae0;
+	--dl-primary: #3a3f4a;
+	--dl-primary-hover: #49505e;
+	--dl-primary-fg: #f4f6f9;
+	--dl-danger-bg: rgba(255, 107, 114, .16);
+	--dl-danger-fg: #ff858b;
+}
+
+body.node-main-login > .main > .main-right > #maincontent > .container {
+	flex: 0 0 auto;
+	width: min(400px, calc(100% - 32px));
+	margin: 16px;
+}
+
+body.node-main-login > .main > .main-right > #maincontent > .container > form.design-login-form {
+	display: flex;
+	flex-direction: column;
+	gap: 15px;
+	padding: 30px 30px 28px;
+	text-align: left;
+	color: var(--dl-ink);
+	font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.design-login-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 9px;
+}
+.design-login-brand {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	min-width: 0;
+}
+.design-login-title {
+	font-size: 26px;
+	font-weight: 800;
+	letter-spacing: -.65px;
+	line-height: 1.12;
+	color: var(--dl-ink);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.design-login-model {
+	font-size: 12.5px;
+	font-weight: 500;
+	color: var(--dl-muted);
+	line-height: 1.35;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+/* Sun / moon pill switch (state driven by header.ut's mode script) */
+.design-mode-switch {
+	display: inline-flex;
+	align-items: center;
+	flex: none;
+	gap: 2px;
+	padding: 3px;
+	border-radius: 999px;
+	background: var(--dl-subtle);
+	border: 1px solid var(--dl-border);
+}
+.design-mode-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 29px;
+	height: 25px;
+	padding: 0;
+	border: 0;
+	border-radius: 999px;
+	background: transparent;
+	color: var(--dl-muted);
+	cursor: pointer;
+	transition: background .16s ease, color .16s ease, box-shadow .16s ease;
+}
+.design-mode-btn svg {
+	width: 14px;
+	height: 14px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.85;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+.design-mode-btn.is-active {
+	background: var(--dl-primary);
+	color: var(--dl-primary-fg);
+	box-shadow: 0 1px 4px rgba(15, 23, 42, .22);
+}
+
+.design-login-error {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	padding: 10px 12px;
+	border-radius: 11px;
+	background: var(--dl-danger-bg);
+	color: var(--dl-danger-fg);
+	font-size: 12px;
+	font-weight: 500;
+}
+.design-login-error svg {
+	width: 16px;
+	height: 16px;
+	flex: none;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.9;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.design-field {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.design-field-label {
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--dl-muted);
+}
+.design-input-box {
+	position: relative;
+	display: flex;
+	align-items: center;
+}
+.design-input-ico {
+	position: absolute;
+	left: 13px;
+	width: 16px;
+	height: 16px;
+	fill: none;
+	stroke: var(--dl-muted);
+	stroke-width: 1.8;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	pointer-events: none;
+	transition: stroke .15s ease;
+}
+.design-input {
+	width: 100%;
+	height: 44px;
+	padding: 0 42px 0 39px;
+	border-radius: 11px;
+	border: 1.5px solid var(--dl-border);
+	background: var(--dl-input-bg);
+	color: var(--dl-ink);
+	font: inherit;
+	font-size: 14px;
+	outline: none;
+	transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.design-input::placeholder { color: var(--dl-muted); opacity: .85; }
+.design-input:focus {
+	border-color: var(--dl-accent);
+	box-shadow: 0 0 0 3px rgba(24, 163, 186, .18);
+}
+.design-input-box:focus-within .design-input-ico { stroke: var(--dl-accent); }
+
+.design-pwd-toggle {
+	position: absolute;
+	right: 7px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	padding: 0;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--dl-muted);
+	cursor: pointer;
+	transition: color .14s ease, background .14s ease;
+}
+.design-pwd-toggle:hover { color: var(--dl-ink); background: var(--dl-subtle); }
+.design-pwd-toggle svg {
+	width: 16px;
+	height: 16px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.8;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+.design-pwd-toggle .ico-eye-off,
+.design-pwd-toggle.is-shown .ico-eye { display: none; }
+.design-pwd-toggle.is-shown .ico-eye-off { display: block; }
+
+.design-login-submit {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 7px;
+	width: 100%;
+	height: 44px;
+	margin-top: 6px;
+	border: 1px solid transparent;
+	border-radius: 11px;
+	background: var(--dl-primary);
+	color: var(--dl-primary-fg);
+	font: inherit;
+	font-size: 14.5px;
+	font-weight: 600;
+	cursor: pointer;
+	box-shadow: 0 8px 20px rgba(15, 23, 42, .18);
+	transition: background .15s ease, box-shadow .2s ease, transform .12s ease;
+}
+.design-login-submit:hover {
+	background: var(--dl-primary-hover);
+	box-shadow: 0 0 10px rgba(82, 168, 236, .45), 0 8px 20px rgba(15, 23, 42, .22);
+}
+.design-login-submit:active { transform: scale(.99); }
+.design-login-submit svg {
+	width: 16px;
+	height: 16px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+.design-login-extra { color: var(--dl-muted); font-size: 12.5px; text-align: center; }
+
+@media (max-width: 480px) {
+	body.node-main-login > .main > .main-right > #maincontent > .container > form.design-login-form {
+		padding: 24px 20px 22px;
+	}
+	.design-login-title { font-size: 24px; }
+}

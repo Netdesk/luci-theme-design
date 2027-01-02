@@ -135,7 +135,26 @@
 		const fallback = root.dataset.designDefault;
 		const media = window.matchMedia('(prefers-color-scheme: dark)');
 		const color = document.querySelector('meta[name="theme-color"]');
-		let mode, button;
+		let mode, button, switchWrap;
+
+		// The login page has a two-button light/dark pill instead of the
+		// single cycling #design-mode button. Both drive the same state and
+		// share the same localStorage key, so a choice made before login is
+		// kept afterwards.
+		function paintSwitch() {
+			if (!switchWrap) return;
+			const dark = root.dataset.designDark === 'true';
+			const lightBtn = switchWrap.querySelector('[data-mode="light"]');
+			const darkBtn = switchWrap.querySelector('[data-mode="dark"]');
+			if (lightBtn) {
+				lightBtn.classList.toggle('is-active', !dark);
+				lightBtn.setAttribute('aria-pressed', String(!dark));
+			}
+			if (darkBtn) {
+				darkBtn.classList.toggle('is-active', dark);
+				darkBtn.setAttribute('aria-pressed', String(dark));
+			}
+		}
 
 		function apply(value) {
 			mode = modes.includes(value) ? value : fallback;
@@ -150,6 +169,7 @@
 				button.title = button.dataset.label + ' · ' + text;
 				button.setAttribute('aria-label', button.title);
 			}
+			paintSwitch();
 		}
 
 		function save() {
@@ -200,12 +220,25 @@
 		window.addEventListener('pageshow', e => { if (e.persisted) restore(); });
 		document.addEventListener('DOMContentLoaded', () => {
 			button = document.getElementById('design-mode');
-			if (!button) return;
+			switchWrap = document.getElementById('design-login-mode');
 			apply(mode);
-			button.addEventListener('click', () => {
-				apply(modes[(modes.indexOf(mode) + 1) % modes.length]);
-				save();
-			});
+			if (button) {
+				button.addEventListener('click', () => {
+					apply(modes[(modes.indexOf(mode) + 1) % modes.length]);
+					save();
+				});
+			}
+			if (switchWrap) {
+				switchWrap.addEventListener('click', ev => {
+					const btn = ev.target.closest('[data-mode]');
+					if (!btn) return;
+					const wantDark = btn.dataset.mode === 'dark';
+					// Picking the value the system already uses means "follow system".
+					const next = (wantDark === media.matches) ? 'normal' : (wantDark ? 'dark' : 'light');
+					apply(next);
+					save();
+				});
+			}
 		});
 	})();
 </script>
