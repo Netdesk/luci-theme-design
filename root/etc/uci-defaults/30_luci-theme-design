@@ -275,4 +275,11 @@ fi
 # is not up yet.
 ACTION=ifup INTERFACE=install /etc/hotplug.d/iface/90-design-wallpapers
 
+# LuCI keeps a menu/module cache in /tmp. After an upgrade the login page can
+# otherwise keep rendering the previous version's header.ut (and its inline
+# wallpaper controller) until someone clears the cache by hand. These files are
+# rebuilt on the next request, so no uhttpd restart is needed - restarting from
+# inside a package install would kill the very HTTP session doing the install.
+rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
+
 exit 0
